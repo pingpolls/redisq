@@ -728,6 +728,117 @@ describe("RedisQ Tests", () => {
         expect(Bun.inspect(queue)).not.toContain("s3cret-pw");
         void queue.close();
     });
+
+    test("14. An idle worker polls Redis a few times a second, not twenty", async () => {
+        const redis = new Bun.RedisClient(
+            `redis://${redisConfig.host}:${redisConfig.port}`,
+        );
+        const queue = new RedisQ({ ...redisConfig, redis });
+        await queue.deleteQueue("test-idle");
+        await queue.createQueue({ qname: "test-idle" });
+
+        let commands = 0;
+        const send = redis.send.bind(redis);
+        const rpop = redis.rpop.bind(redis);
+        redis.send = ((...args: Parameters<typeof send>) => {
+            commands++;
+            return send(...args);
+        }) as typeof redis.send;
+        redis.rpop = ((...args: Parameters<typeof rpop>) => {
+            commands++;
+            return rpop(...args);
+        }) as typeof redis.rpop;
+
+        queue.startWorker("test-idle", async () => ({ success: true }), {
+            concurrency: 4,
+            ...workerConfig,
+        });
+        await Bun.sleep(1500);
+        const warm = commands;
+        await Bun.sleep(2000);
+        const idle = commands - warm;
+
+        // Four loops at the old 50ms sleep made ~320 commands in 2s.
+        expect(idle).toBeLessThan(40);
+        await queue.close();
+    });
+
+    test("15. A message sent by the same process wakes an idle worker at once", async () => {
+        const queue = new RedisQ(redisConfig);
+        await queue.deleteQueue("test-wake");
+        await queue.createQueue({ qname: "test-wake" });
+
+        let receivedAt = 0;
+        queue.startWorker(
+            "test-wake",
+            async () => {
+                receivedAt = Date.now();
+                return { success: true };
+            },
+            workerConfig,
+        );
+        // Let the loop back off to its longest wait.
+        await Bun.sleep(2500);
+
+        const sentAt = Date.now();
+        await queue.sendMessage({ message: "hi", qname: "test-wake" });
+        while (receivedAt === 0) await Bun.sleep(10);
+
+        expect(receivedAt - sentAt).toBeLessThan(300);
+        await queue.close();
+    });
+
+    test("16. Two processes promoting the same delayed message deliver it once", async () => {
+        const a = new RedisQ(redisConfig);
+        const b = new RedisQ(redisConfig);
+        await a.deleteQueue("test-promote");
+        await a.createQueue({ qname: "test-promote" });
+
+        for (let i = 0; i < 20; i++) {
+            await a.sendMessage({
+                delay: 200,
+                message: String(i),
+                qname: "test-promote",
+            });
+        }
+
+        const seen: string[] = [];
+        const handler = async (received: { message: string }) => {
+            seen.push(received.message);
+            return { success: true };
+        };
+        a.startWorker("test-promote", handler, {
+            concurrency: 2,
+            ...workerConfig,
+        });
+        b.startWorker("test-promote", handler, {
+            concurrency: 2,
+            ...workerConfig,
+        });
+
+        const deadline = Date.now() + 5000;
+        while (seen.length < 20 && Date.now() < deadline) await Bun.sleep(50);
+        await Bun.sleep(500);
+
+        expect(seen.length).toBe(20);
+        expect(new Set(seen).size).toBe(20);
+        await Promise.all([a.close(), b.close()]);
+    });
+
+    test("17. Starting a batch worker twice keeps one schedule", async () => {
+        const queue = new RedisQ(redisConfig);
+        await queue.deleteQueue("test-twice:batch");
+        await queue.createQueue({ every: 1, qname: "test-twice:batch" });
+
+        const handler = async () => ({ success: true });
+        expect(
+            await queue.startWorker("test-twice:batch", handler, workerConfig),
+        ).toBe(true);
+        expect(
+            await queue.startWorker("test-twice:batch", handler, workerConfig),
+        ).toBe(false);
+        await queue.close();
+    });
 });
 
 afterAll(async () => {

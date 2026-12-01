@@ -195,6 +195,12 @@ const MAXSIZE_CACHE_TTL_MS = 5_000;
 const QUEUE_NAME_PATTERN = /^[a-zA-Z0-9_:-]{1,160}$/;
 const NAMESPACE_PATTERN = /^[a-zA-Z0-9_:-]{1,64}$/;
 const MAX_BATCH_ID_LENGTH = 256;
+/** First wait after an empty poll; doubles on each further empty poll. */
+const MIN_IDLE_MS = 50;
+/** Longest wait between polls of an empty queue (and after a Redis error). */
+const MAX_IDLE_MS = 1000;
+/** How often one process promotes a queue's due delayed messages. */
+const PROMOTE_INTERVAL_MS = 250;
 
 /**
  * A lightweight, type-safe Redis-based message queue for Bun.
@@ -207,6 +213,10 @@ export class RedisQ {
     private maxSizeCache: Map<string, { maxsize: number; expires: number }> =
         new Map();
     private isClosing = false;
+    /** Idle loops of a queue waiting for work, woken early by a local send. */
+    private idleWaiters: Map<string, Set<() => void>> = new Map();
+    /** When each queue last promoted its due delayed messages. */
+    private lastPromoted: Map<string, number> = new Map();
 
     /**
      * Initializes the RedisQ client.
@@ -550,6 +560,7 @@ export class RedisQ {
                 this.redis.hset(messagesKey, { [id]: encoded }),
                 this.redis.send("LPUSH", [queueKey, id]),
             ]);
+            this.wake(qname);
         }
 
         return id;
@@ -825,27 +836,73 @@ export class RedisQ {
         ]);
     }
 
+    /**
+     * Moves due delayed messages onto the queue, at most once per
+     * `PROMOTE_INTERVAL_MS` per queue in this process, however many loops
+     * consume it. A message moves only when this call removed it from the
+     * delayed set, so concurrent promoters never push it twice.
+     */
     private async processDelayedMessages(qname: string): Promise<void> {
+        const now = Date.now();
+        if (now - (this.lastPromoted.get(qname) ?? 0) < PROMOTE_INTERVAL_MS) {
+            return;
+        }
+        this.lastPromoted.set(qname, now);
+
         const delayedKey = this.getKey(qname, "delayed");
         const queueKey = this.getKey(qname, "queue");
-        const now = Date.now();
 
-        const ready = await this.redis.send("ZRANGEBYSCORE", [
+        const ready = (await this.redis.send("ZRANGEBYSCORE", [
             delayedKey,
             "-inf",
             now.toString(),
-        ]);
+        ])) as string[] | null;
 
-        if (ready && (ready as string[]).length > 0) {
-            const pipeline = [];
-            for (const id of ready as string[]) {
-                pipeline.push(
-                    this.redis.send("LPUSH", [queueKey, id]),
-                    this.redis.send("ZREM", [delayedKey, id]),
-                );
+        if (!ready || ready.length === 0) return;
+
+        const removed = await Promise.all(
+            ready.map((id) => this.redis.send("ZREM", [delayedKey, id])),
+        );
+        const moved = ready.filter((_, i) => Number(removed[i]) === 1);
+        if (moved.length === 0) return;
+
+        await this.redis.send("LPUSH", [queueKey, ...moved]);
+        this.wake(qname);
+    }
+
+    /** Resolves every loop of `qname` currently sleeping in `idle()`. */
+    private wake(qname: string): void {
+        const waiters = this.idleWaiters.get(qname);
+        if (!waiters) return;
+        for (const resolve of waiters) resolve();
+        waiters.clear();
+    }
+
+    /**
+     * Sleeps `ms`, or less when a message for `qname` is sent or promoted in
+     * this process, or the worker is stopped.
+     */
+    private idle(
+        qname: string,
+        ms: number,
+        signal: AbortSignal,
+    ): Promise<void> {
+        return new Promise((resolve) => {
+            let waiters = this.idleWaiters.get(qname);
+            if (!waiters) {
+                waiters = new Set();
+                this.idleWaiters.set(qname, waiters);
             }
-            await Promise.all(pipeline);
-        }
+            const done = () => {
+                clearTimeout(timer);
+                signal.removeEventListener("abort", done);
+                waiters.delete(done);
+                resolve();
+            };
+            const timer = setTimeout(done, ms);
+            signal.addEventListener("abort", done, { once: true });
+            waiters.add(done);
+        });
     }
 
     private async processBatches(
@@ -945,7 +1002,7 @@ export class RedisQ {
         const { concurrency = 1, silent = false } = options;
 
         this.assertQueueName(qname);
-        if (this.workers.has(qname)) {
+        if (this.workers.has(qname) || this.batchJobs.has(qname)) {
             return false;
         }
 
@@ -1016,6 +1073,9 @@ export class RedisQ {
     ): Promise<void> {
         const queueKey = this.getKey(qname, "queue");
         const BATCH_SIZE = 50;
+        // Empty polls back off from MIN to MAX_IDLE_MS, so an idle queue
+        // costs about one RPOP a second instead of twenty.
+        let idleMs = MIN_IDLE_MS;
 
         while (!signal.aborted) {
             try {
@@ -1024,6 +1084,7 @@ export class RedisQ {
                 const ids = await this.redis.rpop(queueKey, BATCH_SIZE);
 
                 if (ids && ids.length > 0) {
+                    idleMs = MIN_IDLE_MS;
                     const messages = await this.fetchMessages(
                         qname,
                         ids as string[],
@@ -1059,7 +1120,8 @@ export class RedisQ {
                         ]);
                     }
                 } else {
-                    await Bun.sleep(50);
+                    await this.idle(qname, idleMs, signal);
+                    idleMs = Math.min(idleMs * 2, MAX_IDLE_MS);
                 }
             } catch (error) {
                 if (!signal.aborted) {
@@ -1069,7 +1131,7 @@ export class RedisQ {
                             (error as Error).message,
                         );
                     }
-                    await Bun.sleep(100);
+                    await this.idle(qname, MAX_IDLE_MS, signal);
                 }
             }
         }

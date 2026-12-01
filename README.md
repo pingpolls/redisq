@@ -430,6 +430,8 @@ await queue.startWorker('analytics:batch', async (batch) => {
 });
 ```
 
+An idle regular worker backs off between polls, from 50ms up to 1s, so an empty queue costs about one Redis command a second per loop. A message sent from the same `RedisQ` instance wakes its workers at once; one sent from another process is picked up within a second. Delayed and retried messages are promoted at most every 250ms per queue in each process, and each one is delivered once even when several processes promote it.
+
 ### deleteMessage
 
 Manually delete a message from the queue.
