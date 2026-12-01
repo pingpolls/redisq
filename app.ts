@@ -173,6 +173,22 @@ export interface BatchMessage {
     attempt: number;
 }
 
+/**
+ * Options for a worker.
+ */
+export interface WorkerOptions {
+    /** Suppresses error logging. */
+    silent?: boolean;
+    /**
+     * How long, in milliseconds, a message or batch may run before the queue
+     * treats its worker as gone (a crash or a deploy) and hands it out again.
+     * Set it above the longest run the handler can take, or a slow run is
+     * handed out twice.
+     * @default 900000 (15 minutes)
+     */
+    visibilityTimeoutMs?: number;
+}
+
 interface StoredMessage {
     id: string;
     message: string;
@@ -201,6 +217,136 @@ const MIN_IDLE_MS = 50;
 const MAX_IDLE_MS = 1000;
 /** How often one process promotes a queue's due delayed messages. */
 const PROMOTE_INTERVAL_MS = 250;
+/** How often one process returns a queue's stale claims to the queue. */
+const RECLAIM_INTERVAL_MS = 30_000;
+/**
+ * How long a claimed message or batch may run before another pass treats
+ * its worker as gone (a crash or a deploy) and hands it out again.
+ */
+const DEFAULT_VISIBILITY_TIMEOUT_MS = 15 * 60_000;
+
+/**
+ * Pops up to ARGV[1] ids and records each as claimed at ARGV[2] in the
+ * processing set, in one step, so a stop between the pop and the handler's
+ * end never loses track of a message.
+ * KEYS: queue, processing.
+ */
+const CLAIM_MESSAGES = `
+local ids = redis.call('RPOP', KEYS[1], ARGV[1])
+if not ids then return {} end
+for _, id in ipairs(ids) do redis.call('ZADD', KEYS[2], ARGV[2], id) end
+return ids`;
+
+/**
+ * Drops finished messages: their bodies and their claims.
+ * KEYS: messages, processing. ARGV: ids.
+ */
+const ACK_MESSAGES = `
+for _, id in ipairs(ARGV) do
+    redis.call('HDEL', KEYS[1], id)
+    redis.call('ZREM', KEYS[2], id)
+end
+return #ARGV`;
+
+/**
+ * Moves a claimed message to the delayed set with its updated body, only
+ * while this worker still holds the claim.
+ * KEYS: messages, processing, delayed. ARGV: id, body, deliverAt.
+ */
+const RETRY_MESSAGE = `
+if redis.call('ZREM', KEYS[2], ARGV[1]) == 0 then return 0 end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+redis.call('ZADD', KEYS[3], ARGV[3], ARGV[1])
+return 1`;
+
+/**
+ * Returns claims older than ARGV[1] to the queue.
+ * KEYS: processing, queue.
+ */
+const RECLAIM_MESSAGES = `
+local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+for _, id in ipairs(ids) do
+    redis.call('ZREM', KEYS[1], id)
+    redis.call('LPUSH', KEYS[2], id)
+end
+return #ids`;
+
+/**
+ * Stores a batch message and marks its batch pending every time, so a batch
+ * whose earlier run never finished still runs once more messages arrive.
+ * KEYS: messages, batch set, batch-meta, pending-batches.
+ * ARGV: id, body, batchId, meta.
+ */
+const SEND_BATCH_MESSAGE = `
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+redis.call('SADD', KEYS[2], ARGV[1])
+redis.call('HSETNX', KEYS[3], ARGV[3], ARGV[4])
+redis.call('SADD', KEYS[4], ARGV[3])
+return 1`;
+
+/**
+ * Claims a pending batch unless a run of it is still going.
+ * KEYS: pending-batches, processing-batches. ARGV: batchId, now.
+ */
+const CLAIM_BATCH = `
+if redis.call('ZSCORE', KEYS[2], ARGV[1]) then return 0 end
+if redis.call('SREM', KEYS[1], ARGV[1]) == 0 then return 0 end
+redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1])
+return 1`;
+
+/**
+ * Removes the messages a run received and releases its claim. Messages that
+ * arrived during the run stay and run next pass as a fresh batch; a batch
+ * with none left loses its metadata.
+ * KEYS: batch set, messages, batch-meta, pending-batches, processing-batches.
+ * ARGV: batchId, fresh meta, ids.
+ */
+const FINISH_BATCH = `
+for i = 3, #ARGV do
+    redis.call('SREM', KEYS[1], ARGV[i])
+    redis.call('HDEL', KEYS[2], ARGV[i])
+end
+redis.call('ZREM', KEYS[5], ARGV[1])
+if redis.call('SCARD', KEYS[1]) == 0 then
+    redis.call('HDEL', KEYS[3], ARGV[1])
+    redis.call('SREM', KEYS[4], ARGV[1])
+    return 1
+end
+redis.call('HSET', KEYS[3], ARGV[1], ARGV[2])
+redis.call('SADD', KEYS[4], ARGV[1])
+return 0`;
+
+/**
+ * Puts a failed batch back as pending with its updated metadata, only while
+ * this run still holds the claim.
+ * KEYS: batch-meta, pending-batches, processing-batches. ARGV: batchId, meta.
+ */
+const RETRY_BATCH = `
+if redis.call('ZREM', KEYS[3], ARGV[1]) == 0 then return 0 end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+redis.call('SADD', KEYS[2], ARGV[1])
+return 1`;
+
+/**
+ * Makes every batch with metadata runnable again when no run holds it:
+ * claims older than ARGV[1], and batches left neither pending nor claimed
+ * (by a stop under an older version).
+ * KEYS: batch-meta, pending-batches, processing-batches.
+ */
+const RECLAIM_BATCHES = `
+local stale = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', ARGV[1])
+for _, id in ipairs(stale) do
+    redis.call('ZREM', KEYS[3], id)
+    redis.call('SADD', KEYS[2], id)
+end
+local count = #stale
+for _, id in ipairs(redis.call('HKEYS', KEYS[1])) do
+    if redis.call('SISMEMBER', KEYS[2], id) == 0 and not redis.call('ZSCORE', KEYS[3], id) then
+        redis.call('SADD', KEYS[2], id)
+        count = count + 1
+    end
+end
+return count`;
 
 /**
  * A lightweight, type-safe Redis-based message queue for Bun.
@@ -217,6 +363,8 @@ export class RedisQ {
     private idleWaiters: Map<string, Set<() => void>> = new Map();
     /** When each queue last promoted its due delayed messages. */
     private lastPromoted: Map<string, number> = new Map();
+    /** When each queue last returned its stale claims. */
+    private lastReclaimed: Map<string, number> = new Map();
 
     /**
      * Initializes the RedisQ client.
@@ -258,6 +406,20 @@ export class RedisQ {
 
     private getKey(qname: string, suffix = ""): string {
         return suffix ? `${this.ns}:${qname}:${suffix}` : `${this.ns}:${qname}`;
+    }
+
+    /** Runs a Lua script, so its steps happen as one atomic Redis command. */
+    private script(
+        source: string,
+        keys: string[],
+        args: (string | number)[],
+    ): Promise<unknown> {
+        return this.redis.send("EVAL", [
+            source,
+            String(keys.length),
+            ...keys,
+            ...args.map(String),
+        ]);
     }
 
     /**
@@ -487,6 +649,8 @@ export class RedisQ {
                 this.getKey(qname, "queue"),
                 this.getKey(qname, "batch-meta"),
                 this.getKey(qname, "pending-batches"),
+                this.getKey(qname, "processing"),
+                this.getKey(qname, "processing-batches"),
             ),
         );
 
@@ -610,26 +774,22 @@ export class RedisQ {
         const batchKey = this.getKey(qname, `batch:${batchId}`);
         const batchMetaKey = this.getKey(qname, "batch-meta");
 
-        const [_, __, batchExists] = await Promise.all([
-            this.redis.hset(messagesKey, { [id]: encoded }),
-            this.redis.sadd(batchKey, id),
-            this.redis.hexists(batchMetaKey, batchId),
-        ]);
+        const encodedMeta = this.encodeBatchMeta({
+            attempt: 1,
+            batchId,
+            sent: now,
+        });
 
-        if (!batchExists) {
-            const batchMeta: StoredBatchMeta = {
-                attempt: 1,
-                batchId,
-                sent: now,
-            };
-            const encodedMeta = this.encodeBatchMeta(batchMeta);
-            const pendingBatchesKey = this.getKey(qname, "pending-batches");
-
-            await Promise.all([
-                this.redis.hset(batchMetaKey, { [batchId]: encodedMeta }),
-                this.redis.sadd(pendingBatchesKey, batchId),
-            ]);
-        }
+        await this.script(
+            SEND_BATCH_MESSAGE,
+            [
+                messagesKey,
+                batchKey,
+                batchMetaKey,
+                this.getKey(qname, "pending-batches"),
+            ],
+            [id, encoded, batchId, encodedMeta],
+        );
 
         return id;
     }
@@ -698,15 +858,15 @@ export class RedisQ {
             this.redis.hget(batchMetaKey, batchId),
         ]);
 
-        if (
-            !messageIds ||
-            (messageIds as string[]).length === 0 ||
-            !metaEncoded
-        ) {
+        if (!messageIds || (messageIds as string[]).length === 0) {
             return null;
         }
 
-        const meta = this.decodeBatchMeta(metaEncoded);
+        // A batch can lose its metadata to a stop under an older version;
+        // its messages still run, as a first attempt.
+        const meta: StoredBatchMeta = metaEncoded
+            ? this.decodeBatchMeta(metaEncoded)
+            : { attempt: 1, batchId, sent: Date.now() };
         const messages = await this.fetchMessages(
             qname,
             messageIds as string[],
@@ -733,50 +893,69 @@ export class RedisQ {
         return deleted > 0;
     }
 
-    private async deleteBatch(qname: string, batchId: string): Promise<void> {
-        const batchKey = this.getKey(qname, `batch:${batchId}`);
-        const batchMetaKey = this.getKey(qname, "batch-meta");
-
-        const messageIds = (await this.redis.send("SMEMBERS", [batchKey])) as [
-            string,
-        ];
-
-        if (messageIds && messageIds.length > 0) {
-            const messagesKey = this.getKey(qname, "messages");
-            await this.redis.hdel(messagesKey, ...messageIds);
-        }
-
-        await Promise.all([
-            this.redis.del(batchKey),
-            this.redis.hdel(batchMetaKey, batchId),
-        ]);
+    /** Drops finished messages of a regular queue: bodies and claims. */
+    private async ackMessages(qname: string, ids: string[]): Promise<void> {
+        if (ids.length === 0) return;
+        await this.script(
+            ACK_MESSAGES,
+            [this.getKey(qname, "messages"), this.getKey(qname, "processing")],
+            ids,
+        );
     }
 
+    /**
+     * Ends a batch run: removes the messages it received (`ids`) and its
+     * claim. Messages sent during the run stay for the next pass.
+     */
+    private async finishBatch(
+        qname: string,
+        batchId: string,
+        ids: string[],
+    ): Promise<void> {
+        const freshMeta = this.encodeBatchMeta({
+            attempt: 1,
+            batchId,
+            sent: Date.now(),
+        });
+        await this.script(
+            FINISH_BATCH,
+            [
+                this.getKey(qname, `batch:${batchId}`),
+                this.getKey(qname, "messages"),
+                this.getKey(qname, "batch-meta"),
+                this.getKey(qname, "pending-batches"),
+                this.getKey(qname, "processing-batches"),
+            ],
+            [batchId, freshMeta, ...ids],
+        );
+    }
+
+    /**
+     * Schedules a failed message again, or drops it once its retries are
+     * spent. While closing it does nothing: the claim stays and a later
+     * pass hands the message out again after the visibility timeout.
+     */
     private async retryMessage(qname: string, id: string): Promise<void> {
         if (this.isClosing) return;
 
         const key = this.getKey(qname);
         const attrs = await this.redis.hgetall(key);
+        const messagesKey = this.getKey(qname, "messages");
+        const encoded = await this.redis.hget(messagesKey, id);
 
-        if (!attrs || Object.keys(attrs).length === 0) {
+        if (!attrs || Object.keys(attrs).length === 0 || !encoded) {
+            await this.ackMessages(qname, [id]);
             return;
         }
 
         const maxRetries = Number(attrs.maxRetries);
         const maxBackoffSeconds = Number(attrs.maxBackoffSeconds);
 
-        const messagesKey = this.getKey(qname, "messages");
-        const encoded = await this.redis.hget(messagesKey, id);
-
-        if (!encoded) {
-            return;
-        }
-
         const msg = this.decodeMessage(encoded);
         const { attempt } = msg;
 
         if (maxRetries === 0 || (maxRetries !== -1 && attempt > maxRetries)) {
-            await this.redis.hdel(messagesKey, id);
+            await this.ackMessages(qname, [id]);
             return;
         }
 
@@ -788,61 +967,74 @@ export class RedisQ {
         const backoffMs = backoffSeconds * 1000;
 
         msg.attempt += 1;
-        const updatedEncoded = this.encodeMessage(msg);
 
-        const delayedKey = this.getKey(qname, "delayed");
-        const deliverAt = Date.now() + backoffMs;
-
-        await Promise.all([
-            this.redis.hset(messagesKey, { [id]: updatedEncoded }),
-            this.redis.send("ZADD", [delayedKey, deliverAt.toString(), id]),
-        ]);
+        await this.script(
+            RETRY_MESSAGE,
+            [
+                messagesKey,
+                this.getKey(qname, "processing"),
+                this.getKey(qname, "delayed"),
+            ],
+            [id, this.encodeMessage(msg), Date.now() + backoffMs],
+        );
     }
 
-    private async retryBatch(qname: string, batchId: string): Promise<void> {
+    /**
+     * Puts a failed batch back as pending, or ends it once its retries are
+     * spent. While closing it does nothing: the claim stays and a later
+     * pass runs the batch again after the visibility timeout.
+     */
+    private async retryBatch(
+        qname: string,
+        batch: BatchMessage,
+    ): Promise<void> {
         if (this.isClosing) return;
 
-        const key = this.getKey(qname);
-        const attrs = await this.redis.hgetall(key);
+        const { batchId } = batch;
+        const ids = batch.messages.map((m) => m.id);
+        const attrs = await this.redis.hgetall(this.getKey(qname));
 
         if (!attrs || Object.keys(attrs).length === 0) {
             return;
         }
 
         const maxRetries = Number(attrs.maxRetries);
-
-        const batchMetaKey = this.getKey(qname, "batch-meta");
-        const metaEncoded = await this.redis.hget(batchMetaKey, batchId);
-
-        if (!metaEncoded) {
-            return;
-        }
-
-        const meta = this.decodeBatchMeta(metaEncoded);
-        const { attempt } = meta;
+        const { attempt } = batch;
 
         if (maxRetries === 0 || (maxRetries !== -1 && attempt > maxRetries)) {
-            await this.deleteBatch(qname, batchId);
+            await this.finishBatch(qname, batchId, ids);
             return;
         }
 
-        meta.attempt += 1;
-        const updatedEncoded = this.encodeBatchMeta(meta);
-        const pendingBatchesKey = this.getKey(qname, "pending-batches");
+        const meta: StoredBatchMeta = {
+            attempt: attempt + 1,
+            batchId,
+            sent: batch.sent,
+        };
 
-        await Promise.all([
-            this.redis.hset(batchMetaKey, { [batchId]: updatedEncoded }),
-            this.redis.sadd(pendingBatchesKey, batchId),
-        ]);
+        await this.script(
+            RETRY_BATCH,
+            [
+                this.getKey(qname, "batch-meta"),
+                this.getKey(qname, "pending-batches"),
+                this.getKey(qname, "processing-batches"),
+            ],
+            [batchId, this.encodeBatchMeta(meta)],
+        );
     }
 
     /**
      * Moves due delayed messages onto the queue, at most once per
      * `PROMOTE_INTERVAL_MS` per queue in this process, however many loops
      * consume it. A message moves only when this call removed it from the
-     * delayed set, so concurrent promoters never push it twice.
+     * delayed set, so concurrent promoters never push it twice. Every
+     * `RECLAIM_INTERVAL_MS` it also returns claims older than the
+     * visibility timeout, whose worker stopped before finishing them.
      */
-    private async processDelayedMessages(qname: string): Promise<void> {
+    private async processDelayedMessages(
+        qname: string,
+        visibilityTimeoutMs: number,
+    ): Promise<void> {
         const now = Date.now();
         if (now - (this.lastPromoted.get(qname) ?? 0) < PROMOTE_INTERVAL_MS) {
             return;
@@ -851,6 +1043,18 @@ export class RedisQ {
 
         const delayedKey = this.getKey(qname, "delayed");
         const queueKey = this.getKey(qname, "queue");
+
+        if (now - (this.lastReclaimed.get(qname) ?? 0) >= RECLAIM_INTERVAL_MS) {
+            this.lastReclaimed.set(qname, now);
+            const reclaimed = Number(
+                await this.script(
+                    RECLAIM_MESSAGES,
+                    [this.getKey(qname, "processing"), queueKey],
+                    [now - visibilityTimeoutMs],
+                ),
+            );
+            if (reclaimed > 0) this.wake(qname);
+        }
 
         const ready = (await this.redis.send("ZRANGEBYSCORE", [
             delayedKey,
@@ -909,10 +1113,23 @@ export class RedisQ {
         qname: string,
         handler: (batch: BatchMessage) => Promise<{ success: boolean }>,
         silent: boolean,
+        visibilityTimeoutMs: number,
     ): Promise<void> {
         if (this.isClosing) return;
 
         const pendingBatchesKey = this.getKey(qname, "pending-batches");
+        const processingKey = this.getKey(qname, "processing-batches");
+
+        await this.script(
+            RECLAIM_BATCHES,
+            [
+                this.getKey(qname, "batch-meta"),
+                pendingBatchesKey,
+                processingKey,
+            ],
+            [Date.now() - visibilityTimeoutMs],
+        );
+
         const batchIds = (await this.redis.send("SMEMBERS", [
             pendingBatchesKey,
         ])) as string[] | null;
@@ -924,11 +1141,20 @@ export class RedisQ {
         const batchPromises = batchIds.map(async (batchId) => {
             if (this.isClosing) return;
 
-            await this.redis.srem(pendingBatchesKey, batchId);
+            // Only one run of a batch at a time, across every process.
+            const claimed = Number(
+                await this.script(
+                    CLAIM_BATCH,
+                    [pendingBatchesKey, processingKey],
+                    [batchId, Date.now()],
+                ),
+            );
+            if (claimed !== 1) return;
 
             const batchMessage = await this.fetchBatchMessage(qname, batchId);
 
             if (!batchMessage) {
+                await this.finishBatch(qname, batchId, []);
                 return;
             }
 
@@ -936,9 +1162,13 @@ export class RedisQ {
                 const { success } = await handler(batchMessage);
 
                 if (success) {
-                    await this.deleteBatch(qname, batchId);
+                    await this.finishBatch(
+                        qname,
+                        batchId,
+                        batchMessage.messages.map((m) => m.id),
+                    );
                 } else {
-                    await this.retryBatch(qname, batchId);
+                    await this.retryBatch(qname, batchMessage);
                 }
             } catch (error) {
                 if (!silent) {
@@ -947,7 +1177,7 @@ export class RedisQ {
                         (error as Error).message,
                     );
                 }
-                await this.retryBatch(qname, batchId);
+                await this.retryBatch(qname, batchMessage);
             }
         });
 
@@ -965,12 +1195,12 @@ export class RedisQ {
      *
      * @param qname - The name of the batch queue.
      * @param handler - The function to process each pending batch.
-     * @param options - `silent` suppresses error logging, same as `startWorker`.
+     * @param options - `silent` and `visibilityTimeoutMs`, same as `startWorker`.
      */
     async processBatchesNow(
         qname: string,
         handler: (batch: BatchMessage) => Promise<{ success: boolean }>,
-        options: { silent?: boolean } = {},
+        options: WorkerOptions = {},
     ): Promise<void> {
         this.assertQueueName(qname);
         if (!this.isBatchQueue(qname)) {
@@ -979,8 +1209,11 @@ export class RedisQ {
             );
         }
 
-        const { silent = false } = options;
-        await this.processBatches(qname, handler, silent);
+        const {
+            silent = false,
+            visibilityTimeoutMs = DEFAULT_VISIBILITY_TIMEOUT_MS,
+        } = options;
+        await this.processBatches(qname, handler, silent, visibilityTimeoutMs);
     }
 
     /**
@@ -997,11 +1230,20 @@ export class RedisQ {
                 ? BatchMessage
                 : Message,
         ) => Promise<{ success: boolean }>,
-        options: { concurrency?: number; silent?: boolean } = {},
+        options: WorkerOptions & { concurrency?: number } = {},
     ): Promise<boolean> {
-        const { concurrency = 1, silent = false } = options;
+        const {
+            concurrency = 1,
+            silent = false,
+            visibilityTimeoutMs = DEFAULT_VISIBILITY_TIMEOUT_MS,
+        } = options;
 
         this.assertQueueName(qname);
+        if (!Number.isFinite(visibilityTimeoutMs) || visibilityTimeoutMs <= 0) {
+            throw new Error(
+                "Invalid visibility timeout: use a positive number of milliseconds",
+            );
+        }
         if (this.workers.has(qname) || this.batchJobs.has(qname)) {
             return false;
         }
@@ -1031,6 +1273,7 @@ export class RedisQ {
                             received: BatchMessage,
                         ) => Promise<{ success: boolean }>,
                         silent,
+                        visibilityTimeoutMs,
                     );
                 } catch (error) {
                     if (!silent && !this.isClosing) {
@@ -1056,6 +1299,7 @@ export class RedisQ {
                     controller.signal,
                     i,
                     silent,
+                    visibilityTimeoutMs,
                 ),
             );
 
@@ -1070,27 +1314,32 @@ export class RedisQ {
         signal: AbortSignal,
         workerId: number,
         silent: boolean,
+        visibilityTimeoutMs: number,
     ): Promise<void> {
         const queueKey = this.getKey(qname, "queue");
+        const processingKey = this.getKey(qname, "processing");
         const BATCH_SIZE = 50;
         // Empty polls back off from MIN to MAX_IDLE_MS, so an idle queue
-        // costs about one RPOP a second instead of twenty.
+        // costs about one poll a second instead of twenty.
         let idleMs = MIN_IDLE_MS;
 
         while (!signal.aborted) {
             try {
-                await this.processDelayedMessages(qname);
+                await this.processDelayedMessages(qname, visibilityTimeoutMs);
 
-                const ids = await this.redis.rpop(queueKey, BATCH_SIZE);
+                const ids = (await this.script(
+                    CLAIM_MESSAGES,
+                    [queueKey, processingKey],
+                    [BATCH_SIZE, Date.now()],
+                )) as string[] | null;
 
                 if (ids && ids.length > 0) {
                     idleMs = MIN_IDLE_MS;
-                    const messages = await this.fetchMessages(
-                        qname,
-                        ids as string[],
-                    );
+                    const messages = await this.fetchMessages(qname, ids);
 
-                    const succeeded: string[] = [];
+                    // Ids whose body is gone have nothing to run; release them.
+                    const found = new Set(messages.map((m) => m.id));
+                    const succeeded = ids.filter((id) => !found.has(id));
                     const processingPromises = messages.map((received) =>
                         handler(received)
                             .then(async ({ success }) => {
@@ -1112,13 +1361,8 @@ export class RedisQ {
                     );
                     await Promise.all(processingPromises);
 
-                    // One HDEL for the whole batch instead of one per message.
-                    if (succeeded.length > 0) {
-                        await this.redis.send("HDEL", [
-                            this.getKey(qname, "messages"),
-                            ...succeeded,
-                        ]);
-                    }
+                    // One script for the whole batch instead of one per message.
+                    await this.ackMessages(qname, succeeded);
                 } else {
                     await this.idle(qname, idleMs, signal);
                     idleMs = Math.min(idleMs * 2, MAX_IDLE_MS);

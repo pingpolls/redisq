@@ -12,6 +12,38 @@ const workerConfig = {
     silent: true,
 };
 
+const rawRedis = () =>
+    new Bun.RedisClient(`redis://${redisConfig.host}:${redisConfig.port}`);
+
+const key = (qname: string, suffix: string) =>
+    `${redisConfig.namespace}:${qname}:${suffix}`;
+
+async function waitFor(check: () => Promise<boolean>, timeoutMs = 5_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && !(await check())) await Bun.sleep(50);
+}
+
+/** What a batch queue still holds for `batchId` after its runs. */
+async function batchLeftovers(
+    redis: Bun.RedisClient,
+    qname: string,
+    batchId: string,
+) {
+    return {
+        members: Number(
+            await redis.send("SCARD", [key(qname, `batch:${batchId}`)]),
+        ),
+        messages: Number(await redis.hlen(key(qname, "messages"))),
+        meta: Boolean(await redis.hexists(key(qname, "batch-meta"), batchId)),
+        pending: Number(
+            await redis.send("SCARD", [key(qname, "pending-batches")]),
+        ),
+        processing: Number(
+            await redis.send("ZCARD", [key(qname, "processing-batches")]),
+        ),
+    };
+}
+
 describe("RedisQ Tests", () => {
     test("1. Can send and receive single message", async () => {
         const queue = new RedisQ(redisConfig);
@@ -837,6 +869,222 @@ describe("RedisQ Tests", () => {
         expect(
             await queue.startWorker("test-twice:batch", handler, workerConfig),
         ).toBe(false);
+        await queue.close();
+    });
+    test("18. A batch left unfinished by a stopped run drains on its next message", async () => {
+        const queue = new RedisQ(redisConfig);
+        const redis = rawRedis();
+        const qname = "test-stuck:batch";
+        await queue.deleteQueue(qname);
+        await queue.createQueue({ every: 1, maxRetries: -1, qname });
+
+        // Before 1.4.0 a run that stopped midway left the batch's metadata
+        // behind without a pending entry, and later sends never re-queued it.
+        await queue.sendBatchMessage({ batchId: "tick", message: "a", qname });
+        await redis.srem(key(qname, "pending-batches"), "tick");
+        await queue.sendBatchMessage({ batchId: "tick", message: "b", qname });
+
+        const received: string[] = [];
+        await queue.processBatchesNow(
+            qname,
+            async (batch) => {
+                received.push(...batch.messages.map((m) => m.message));
+                return { success: true };
+            },
+            workerConfig,
+        );
+
+        expect(received.sort()).toEqual(["a", "b"]);
+        expect(await batchLeftovers(redis, qname, "tick")).toEqual({
+            members: 0,
+            messages: 0,
+            meta: false,
+            pending: 0,
+            processing: 0,
+        });
+        redis.close();
+        await queue.close();
+    });
+
+    test("19. A stranded batch with no new messages runs on the next pass", async () => {
+        const queue = new RedisQ(redisConfig);
+        const redis = rawRedis();
+        const qname = "test-stranded:batch";
+        await queue.deleteQueue(qname);
+        await queue.createQueue({ every: 1, qname });
+
+        await queue.sendBatchMessage({ batchId: "b1", message: "x", qname });
+        await redis.srem(key(qname, "pending-batches"), "b1");
+
+        let runs = 0;
+        await queue.processBatchesNow(
+            qname,
+            async () => {
+                runs++;
+                return { success: true };
+            },
+            workerConfig,
+        );
+
+        expect(runs).toBe(1);
+        expect((await batchLeftovers(redis, qname, "b1")).messages).toBe(0);
+        redis.close();
+        await queue.close();
+    });
+
+    test("20. Messages sent while their batch runs are kept for the next run", async () => {
+        const queue = new RedisQ(redisConfig);
+        const redis = rawRedis();
+        const qname = "test-during:batch";
+        await queue.deleteQueue(qname);
+        await queue.createQueue({ every: 1, qname });
+
+        await queue.sendBatchMessage({ batchId: "b", message: "first", qname });
+
+        const runs: string[][] = [];
+        const handler = async (batch: BatchMessage) => {
+            runs.push(batch.messages.map((m) => m.message));
+            if (runs.length === 1) {
+                await queue.sendBatchMessage({
+                    batchId: "b",
+                    message: "second",
+                    qname,
+                });
+                // A second pass while the first still runs leaves it alone.
+                await queue.processBatchesNow(qname, handler, workerConfig);
+            }
+            return { success: true };
+        };
+
+        await queue.processBatchesNow(qname, handler, workerConfig);
+        expect(runs).toEqual([["first"]]);
+
+        await queue.processBatchesNow(qname, handler, workerConfig);
+        expect(runs).toEqual([["first"], ["second"]]);
+        expect(await batchLeftovers(redis, qname, "b")).toEqual({
+            members: 0,
+            messages: 0,
+            meta: false,
+            pending: 0,
+            processing: 0,
+        });
+        redis.close();
+        await queue.close();
+    });
+
+    test("21. A batch claimed by a run that never finished runs again after the visibility timeout", async () => {
+        const queue = new RedisQ(redisConfig);
+        const redis = rawRedis();
+        const qname = "test-claimed:batch";
+        await queue.deleteQueue(qname);
+        await queue.createQueue({ every: 1, qname });
+
+        await queue.sendBatchMessage({ batchId: "b", message: "x", qname });
+        await redis.srem(key(qname, "pending-batches"), "b");
+        await redis.send("ZADD", [
+            key(qname, "processing-batches"),
+            String(Date.now() - 5_000),
+            "b",
+        ]);
+
+        let runs = 0;
+        const handler = async () => {
+            runs++;
+            return { success: true };
+        };
+
+        await queue.processBatchesNow(qname, handler, {
+            ...workerConfig,
+            visibilityTimeoutMs: 60_000,
+        });
+        expect(runs).toBe(0);
+
+        await queue.processBatchesNow(qname, handler, {
+            ...workerConfig,
+            visibilityTimeoutMs: 1_000,
+        });
+        expect(runs).toBe(1);
+        expect((await batchLeftovers(redis, qname, "b")).processing).toBe(0);
+        redis.close();
+        await queue.close();
+    });
+
+    test("22. A message whose worker stopped midway is delivered again and leaves no body", async () => {
+        const queue = new RedisQ(redisConfig);
+        const redis = rawRedis();
+        const qname = "test-reclaim";
+        await queue.deleteQueue(qname);
+        await queue.createQueue({ qname });
+
+        const id = await queue.sendMessage({ message: "m", qname });
+        // What a worker that stopped mid-handler leaves: popped and claimed.
+        await redis.send("RPOP", [key(qname, "queue")]);
+        await redis.send("ZADD", [
+            key(qname, "processing"),
+            String(Date.now() - 5_000),
+            id,
+        ]);
+
+        const delivered = await new Promise<string>((resolve) => {
+            queue.startWorker(
+                qname,
+                async (received) => {
+                    resolve(received.id);
+                    return { success: true };
+                },
+                { ...workerConfig, visibilityTimeoutMs: 1_000 },
+            );
+        });
+        expect(delivered).toBe(id);
+
+        await waitFor(
+            async () => Number(await redis.hlen(key(qname, "messages"))) === 0,
+        );
+        expect(Number(await redis.hlen(key(qname, "messages")))).toBe(0);
+        expect(
+            Number(await redis.send("ZCARD", [key(qname, "processing")])),
+        ).toBe(0);
+        redis.close();
+        await queue.close();
+    });
+
+    test("23. A message that spends its retries, and an id with no body, leave nothing behind", async () => {
+        const queue = new RedisQ(redisConfig);
+        const redis = rawRedis();
+        const qname = "test-exhaust";
+        await queue.deleteQueue(qname);
+        await queue.createQueue({ maxBackoffSeconds: 0, maxRetries: 1, qname });
+
+        await redis.send("LPUSH", [key(qname, "queue"), "no-body"]);
+        await queue.sendMessage({ message: "fails", qname });
+
+        let attempts = 0;
+        queue.startWorker(
+            qname,
+            async () => {
+                attempts++;
+                return { success: false };
+            },
+            workerConfig,
+        );
+
+        await waitFor(
+            async () =>
+                attempts >= 2 &&
+                Number(await redis.hlen(key(qname, "messages"))) === 0 &&
+                Number(
+                    await redis.send("ZCARD", [key(qname, "processing")]),
+                ) === 0,
+        );
+        expect(attempts).toBe(2);
+        expect(Number(await redis.hlen(key(qname, "messages")))).toBe(0);
+        expect(
+            Number(await redis.send("ZCARD", [key(qname, "processing")])),
+        ).toBe(0);
+        expect(Number(await redis.send("ZCARD", [key(qname, "delayed")]))).toBe(
+            0,
+        );
+        redis.close();
         await queue.close();
     });
 });

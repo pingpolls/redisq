@@ -416,7 +416,8 @@ await queue.startWorker('my-queue', async (received) => {
   return { success: true }; // or { success: false } to retry
 }, {
   concurrency?: 1,
-  silent?: false
+  silent?: false,
+  visibilityTimeoutMs?: 900000 // 15 minutes
 });
 
 // Batch queue worker
@@ -431,6 +432,8 @@ await queue.startWorker('analytics:batch', async (batch) => {
 ```
 
 An idle regular worker backs off between polls, from 50ms up to 1s, so an empty queue costs about one Redis command a second per loop. A message sent from the same `RedisQ` instance wakes its workers at once; one sent from another process is picked up within a second. Delayed and retried messages are promoted at most every 250ms per queue in each process, and each one is delivered once even when several processes promote it.
+
+A worker claims each message or batch before running it, and the claim ends when the handler finishes (success, retry or dropped after its last retry). If the process stops in between, through a crash or a deploy, the claim stays, and once it is older than `visibilityTimeoutMs` another pass hands the message or batch out again. Delivery is therefore at least once: set `visibilityTimeoutMs` above your longest handler run, and make handlers safe to run twice. A batch runs in one place at a time; messages sent to it while it runs stay for its next run instead of being deleted with it.
 
 ### deleteMessage
 
